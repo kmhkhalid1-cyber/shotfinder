@@ -6,7 +6,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#000000">
 <title>Shotfinder</title>
-<meta name="claude:search" content="A beginner-friendly camera app that finds the best photo in any scene. Point it at a view, tap Find, and a yellow frame shows the best shot, with hints like move your phone up or zoom to 2x. It also has pose guides, aspect ratios, a night mode for dark scenes, and a film-look photo editor. Like a composition coach camera or an AI viewfinder.">
+<meta name="claude:search" content="A beginner-friendly camera app that finds the best photo in any scene. Point it at a view, tap Find, and a yellow frame shows the best shot, with hints like move your phone up or zoom to 2x. It recognises the scene (beach, portrait, table), offers wide, balanced and close-up suggestions with a short reason, and has a level. It also has pose guides, aspect ratios, a night mode for dark scenes, and a film-look photo editor. Like a composition coach camera or an AI viewfinder.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Instrument+Serif&display=swap" rel="stylesheet">
 <style>
@@ -36,6 +36,11 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--y);outline-offs
 
 /* bottom */
 .hint{min-height:44px;display:flex;align-items:center;justify-content:center;text-align:center;color:var(--y);font-weight:500;font-size:16px;padding:6px 16px}
+.why{min-height:20px;text-align:center;color:var(--mute);font-size:13px;padding:0 16px 6px}
+.picks{display:flex;justify-content:center;gap:8px;padding:0 0 10px}
+.picks button{min-height:36px;padding:0 14px;border-radius:18px;background:var(--pill);font-size:14px;font-weight:600;color:var(--mute)}
+.picks button.on{background:var(--y);color:#000}
+.tag{position:absolute;left:10px;top:10px;padding:5px 10px;border-radius:14px;background:rgba(0,0,0,.55);font-size:13px;font-weight:600;color:#fff;pointer-events:none}
 .zooms{display:flex;justify-content:center;gap:10px;padding:2px 0 10px}
 .zooms button{width:48px;height:48px;border-radius:50%;background:var(--pill);font-size:14px;font-weight:600;color:var(--mute)}
 .zooms button.on{background:rgba(242,213,60,.18);color:var(--y)}
@@ -145,10 +150,13 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:50%;bac
       <img id="still" alt="" hidden>
       <canvas id="ov"></canvas>
       <div class="flash" id="flash"></div>
+      <div class="tag" id="tag" hidden></div>
       <div class="empty" id="empty"><b>No camera yet</b><span>Tap Photo to take or choose a picture.</span></div>
     </div>
   </div>
   <div class="hint" id="hint" aria-live="polite">Tap Find to see the best shot</div>
+  <div class="why" id="why"></div>
+  <div class="picks" id="picks" hidden><button data-i="0">Wide</button><button data-i="1">Balanced</button><button data-i="2">Close-up</button></div>
   <div class="zooms" id="zooms"></div>
   <div class="bar">
     <button class="thumb" id="thumb" aria-label="Last photo"></button>
@@ -202,6 +210,7 @@ let target = null;   // {x,y,s} in visible-view fractions (x,y = top-left), s = 
 let shown = null;    // smoothed copy for drawing
 let tmpl = null, lost = 0, finding = false, ready = false, pose = null;
 let lastShot = null;
+let picks = [], cur = 1, scene = null;
 let night = false, dark = false, busy = false, lastLight = 0;
 
 /* ---------- toast ---------- */
@@ -228,11 +237,10 @@ $('zooms').addEventListener('click', e=>{
   setZoom(z);
 });
 function setZoom(z){
-  if (target){ // keep the target on the same real-world spot
-    const k = z/zoom, cx = (target.x+target.s/2-.5)*k+.5, cy=(target.y+target.s/2-.5)*k+.5, s=target.s*k;
-    target = {x:cx-s/2, y:cy-s/2, s};
-    if (shown) shown = {...target};
-  }
+  const k = z/zoom; // keep the suggestions on the same real-world spot
+  for(const b of picks){ const cx=(b.x+b.s/2-.5)*k+.5, cy=(b.y+b.s/2-.5)*k+.5; b.s*=k; b.x=cx-b.s/2; b.y=cy-b.s/2; }
+  if(target && !picks.includes(target)){ const cx=(target.x+target.s/2-.5)*k+.5, cy=(target.y+target.s/2-.5)*k+.5; target.s*=k; target.x=cx-target.s/2; target.y=cy-target.s/2; }
+  if (shown && target) shown = {...target};
   zoom = z; renderZooms();
   const t = `scale(${z})`; video.style.transform = t; still.style.transform = t;
 }
@@ -254,7 +262,36 @@ function grab(w){ // returns {w,h,d(rgba)}
 function grayOf(f){ const g = new Float32Array(f.w*f.h); for(let i=0;i<g.length;i++){const j=i*4; g[i]=.299*f.d[j]+.587*f.d[j+1]+.114*f.d[j+2];} return g; }
 
 /* ---------- find the shot ---------- */
-function findShot(){
+/* ---------- scene understanding ---------- */
+// 1) an object-detection model (runs on the phone, free) finds people, cups, plants, cars, dogs...
+let detector=null, detLoading=null;
+function loadDetector(){
+  if(detLoading) return detLoading;
+  detLoading=(async()=>{
+    try{
+      const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+      const m=await import(V+'/vision_bundle.mjs');
+      const fs=await m.FilesetResolver.forVisionTasks(V+'/wasm');
+      const opt=d=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite',delegate:d},scoreThreshold:.3,maxResults:12,runningMode:'IMAGE'});
+      try{ detector=await m.ObjectDetector.createFromOptions(fs,opt('GPU')); }catch(e){ detector=await m.ObjectDetector.createFromOptions(fs,opt('CPU')); }
+    }catch(e){ console.warn('Scene detection unavailable',e); }
+  })();
+  return detLoading;
+}
+const NAMES={'dining table':'table','potted plant':'plant','cell phone':'phone','wine glass':'glass','sports ball':'ball','teddy bear':'teddy'};
+const TABLE=new Set(['cup','bowl','wine glass','bottle','fork','knife','spoon','cake','pizza','donut','sandwich','dining table','banana','apple','orange','broccoli','hot dog','carrot','vase']);
+function detectObjects(){
+  if(!detector) return [];
+  try{
+    const [sx,sy,sw,sh]=visibleRect(), f=document.createElement('canvas'); f.width=480; f.height=Math.round(480*sh/sw);
+    f.getContext('2d').drawImage(media(),sx,sy,sw,sh,0,0,f.width,f.height);
+    return detector.detect(f).detections.map(d=>{const b=d.boundingBox,c=d.categories[0];
+      return {raw:c.categoryName,label:NAMES[c.categoryName]||c.categoryName,score:c.score,x:b.originX/f.width,y:b.originY/f.height,w:b.width/f.width,h:b.height/f.height};})
+      .filter(o=>o.w*o.h<.8 && o.w*o.h>.004 && o.raw!=='dining table' && o.score>(o.raw==='person'?.4:.5));
+  }catch(e){ return []; }
+}
+// 2) the picture itself: what stands out, where the horizon is, sky / sea / sand
+function analyze(){
   const f = grab(120), {w,h,d} = f, n = w*h, g = grayOf(f);
   let mr=0,mg=0,mb=0; for(let i=0;i<n;i++){mr+=d[i*4];mg+=d[i*4+1];mb+=d[i*4+2];} mr/=n;mg/=n;mb/=n;
   let sal = new Float32Array(n);
@@ -263,32 +300,105 @@ function findShot(){
     const grad = Math.abs(g[i+1]-g[i-1]) + Math.abs(g[i+w]-g[i-w]);
     const sat = Math.max(r,gg,b)-Math.min(r,gg,b);
     const cd = Math.abs(r-mr)+Math.abs(gg-mg)+Math.abs(b-mb);
-    sal[i] = grad + .35*cd + .25*sat;
+    sal[i] = Math.min(grad,60) + .5*cd + .3*sat;   // cap edges so leaves don't win over everything
   }
-  sal = blur(blur(sal,w,h,3),w,h,3);
-  // integral images of sal, sal*x, sal*y
+  sal = blur(blur(sal,w,h,4),w,h,4);
   const W1=w+1, I=new Float64Array(W1*(h+1)), IX=new Float64Array(W1*(h+1)), IY=new Float64Array(W1*(h+1));
   for(let y=0;y<h;y++){let a=0,ax=0,ay=0;for(let x=0;x<w;x++){const v=sal[y*w+x];a+=v;ax+=v*x;ay+=v*y;const k=(y+1)*W1+x+1;I[k]=I[k-W1]+a;IX[k]=IX[k-W1]+ax;IY[k]=IY[k-W1]+ay;}}
-  const S=(A,x0,y0,x1,y1)=>A[y1*W1+x1]-A[y0*W1+x1]-A[y1*W1+x0]+A[y0*W1+x0];
-  const M = I[h*W1+w]/n + 1e-6;
-  const TH=[[1/3,1/3],[2/3,1/3],[1/3,2/3],[2/3,2/3]];
-  let best=null;
-  for(const s of [.42,.5,.58,.66,.75]){
-    const bw=Math.round(w*s), bh=Math.round(h*s), step=Math.max(2,Math.round(w*.03));
-    const bd=Math.max(1,Math.round(bw*.07));
-    for(let y0=0;y0+bh<=h;y0+=step)for(let x0=0;x0+bw<=w;x0+=step){
-      const x1=x0+bw,y1=y0+bh, tot=S(I,x0,y0,x1,y1), inside=tot/(bw*bh);
-      const inner=S(I,x0+bd,y0+bd,x1-bd,y1-bd);
-      const border=(tot-inner)/(bw*bh-(bw-2*bd)*(bh-2*bd));
-      const cx=(S(IX,x0,y0,x1,y1)/tot - x0)/bw, cy=(S(IY,x0,y0,x1,y1)/tot - y0)/bh;
-      let dmin=9; for(const [tx,ty] of TH) dmin=Math.min(dmin,Math.hypot(cx-tx,cy-ty));
-      dmin=Math.min(dmin, Math.hypot(cx-.5,cy-.5)+.05);
-      const score = inside/M - .8*border/M + .45*(1-dmin/.35) + .5*s;
-      if(!best||score>best.score) best={score,x:x0/w,y:y0/h,s};
-    }
+  // horizon: the row where most columns change brightness the same way
+  let hz=null, best=0;
+  for(let y=Math.round(h*.1);y<h*.9;y++){
+    let sum=0,pos=0,neg=0;
+    for(let x=0;x<w;x++){ let up=0,dn=0; for(let k=1;k<=3;k++){up+=g[(y-k)*w+x];dn+=g[(y+k)*w+x];} const df=(up-dn)/3; sum+=df; if(df>5)pos++; else if(df<-5)neg++; }
+    const cons=Math.max(pos,neg)/w, st=Math.abs(sum/w)*cons;
+    if(cons>.6 && st>best){best=st;hz=y/h;}
   }
-  return {box:best, f, g};
+  if(best<6) hz=null;
+  // colours above / below the horizon
+  let sky=0, sea=0, sand=0;
+  if(hz!=null){
+    const hy=Math.round(hz*h); let na=0, nb=0;
+    for(let y=0;y<hy;y++)for(let x=0;x<w;x++){const j=(y*w+x)*4, r=d[j],gg=d[j+1],b=d[j+2]; na++; if((b>r+8&&b>100)||(r+gg+b>560))sky++;}
+    for(let y=hy;y<h;y++)for(let x=0;x<w;x++){const j=(y*w+x)*4, r=d[j],gg=d[j+1],b=d[j+2]; nb++;
+      if(y<hy+h*.25 && b>r+10 && b>gg-15) sea++;
+      if(r>gg && gg>b && r-b>18 && r>120) sand++;}
+    sky/=na||1; sea/=nb||1; sand/=nb||1;
+  }
+  return {f,g,w,h,I,IX,IY,W1,M:I[h*W1+w]/n+1e-6,hz,sky,sea,sand};
 }
+function classify(sc,objs){
+  const ppl=objs.filter(o=>o.raw==='person'&&o.w*o.h>.015);
+  if(ppl.length) return ppl.length>1?'People':'Portrait';
+  if(objs.some(o=>TABLE.has(o.raw))) return 'Table';
+  if(sc.hz!=null && sc.sky>.45) return (sc.sand>.2||sc.sea>.2)?'Beach':'Landscape';
+  if(objs.some(o=>['car','bus','truck','motorcycle','bicycle'].includes(o.raw))) return 'Street';
+  if(objs.some(o=>['dog','cat','bird','horse'].includes(o.raw))) return 'Pet';
+  return 'Scene';
+}
+// 3) photography rules, scored for every possible frame; best Wide / Balanced / Close-up
+function suggest(sc,objs,type){
+  const {w,h,I,IX,IY,W1,M,hz}=sc, S=(A,x0,y0,x1,y1)=>A[y1*W1+x1]-A[y0*W1+x1]-A[y1*W1+x0]+A[y0*W1+x0];
+  // main subject: people first, then the biggest, most confident, most central object
+  let main=null, mv=0;
+  for(const o of objs){ const c=1-Math.hypot(o.x+o.w/2-.5,o.y+o.h/2-.5); const v=o.score*Math.sqrt(o.w*o.h)*(.5+c)*(o.raw==='person'?2:1); if(v>mv){mv=v;main=o;} }
+  const landscape = type==='Beach'||type==='Landscape';
+  const useHz = hz!=null && (landscape || sc.sky>.3);
+  const bands = [[.84,.9,.96],[.64,.7,.76],[.42,.5,.58]];
+  const out=[];
+  bands.forEach((sizes,bi)=>{
+    let best=null;
+    for(const s of sizes){
+      const bw=Math.round(w*s), bh=Math.round(h*s), step=Math.max(2,Math.round(w*.025)), bd=Math.max(1,Math.round(bw*.06));
+      for(let y0=0;y0+bh<=h;y0+=step)for(let x0=0;x0+bw<=w;x0+=step){
+        const x1=x0+bw,y1=y0+bh, tot=S(I,x0,y0,x1,y1)+1e-6, inner=S(I,x0+bd,y0+bd,x1-bd,y1-bd);
+        const border=(tot-inner)/(bw*bh-(bw-2*bd)*(bh-2*bd));
+        let score = .6*(tot/(bw*bh))/M - .7*border/M;
+        const why=[];
+        const bx=x0/w, by=y0/h;
+        // subject on a third line, never cut off
+        if(main){
+          const ix=Math.max(0,Math.min(bx+s,main.x+main.w)-Math.max(bx,main.x)), iy=Math.max(0,Math.min(by+s,main.y+main.h)-Math.max(by,main.y));
+          const inside=ix*iy/(main.w*main.h);
+          if(inside>.95){
+            const cx=(main.x+main.w/2-bx)/s, cy=(main.y+main.h/2-by)/s;
+            const dx=Math.min(Math.abs(cx-1/3),Math.abs(cx-2/3)), dcen=Math.abs(cx-.5);
+            score += 1.4 + .9*(1-Math.min(dx,dcen+.06)/.2) - .6*Math.max(0,Math.abs(cy-.5)-.25);
+            if(bi===2){ const fill=main.w*main.h/(s*s); score += fill>.12&&fill<.55 ? .8 : -.4; }
+            why.push(`${cap(main.label)} on the ${dcen+.06<dx?'centre line':cx<.5?'left third':'right third'}`);
+          } else score -= inside>.1 ? 2.5 : (bi===2?3:.8);
+        } else {
+          const cx=(S(IX,x0,y0,x1,y1)/tot-x0)/bw, cy=(S(IY,x0,y0,x1,y1)/tot-y0)/bh;
+          let dm=9; for(const tx of[1/3,2/3])for(const ty of[1/3,2/3]) dm=Math.min(dm,Math.hypot(cx-tx,cy-ty));
+          score += .5*(1-dm/.35);
+        }
+        // other objects: keep them whole, don't slice through them
+        let whole=0;
+        for(const o of objs){ if(o===main) continue;
+          const ix=Math.max(0,Math.min(bx+s,o.x+o.w)-Math.max(bx,o.x)), iy=Math.max(0,Math.min(by+s,o.y+o.h)-Math.max(by,o.y)), f=ix*iy/(o.w*o.h);
+          if(f>.95){ score+=.25*o.score; whole++; } else if(f>.15) score-=.6*o.score; }
+        if(whole>=2 && bi<2) why.push('keeps the whole group');
+        // horizon on a third, never through the middle
+        if(useHz){
+          const hb=(hz-by)/s;
+          if(hb>.08&&hb<.92){
+            const d3=Math.min(Math.abs(hb-1/3),Math.abs(hb-2/3));
+            score += (landscape?1.2:.5)*(1-Math.min(d3,.17)/.17);
+            if(Math.abs(hb-.5)<.08) score-=.5;
+            if(d3<.07) why.push(`horizon on the ${hb<.5?'upper':'lower'} third`);
+          } else if(landscape && bi<2) score-=1;
+        }
+        if(!best||score>best.score) best={score,x:bx,y:by,s,why};
+      }
+    }
+    if(best){
+      if(bi===0) best.why.unshift(landscape?`the whole ${type.toLowerCase()} scene`:'shows the whole scene');
+      if(bi===2 && main) best.why=[`close-up on the ${main.label}`, ...best.why.filter(t=>!t.startsWith(cap(main.label)))];
+      out.push({x:best.x,y:best.y,s:best.s,why:best.why.slice(0,2).join(' · ')});
+    }
+  });
+  return out;
+}
+const cap=t=>t[0].toUpperCase()+t.slice(1);
 function blur(a,w,h,r){
   const o=new Float32Array(a.length), t=new Float32Array(a.length);
   for(let y=0;y<h;y++){let acc=0;for(let x=-r;x<w;x++){if(x+r<w)acc+=a[y*w+x+r];if(x-r-1>=0)acc-=a[y*w+x-r-1];if(x>=0)t[y*w+x]=acc;}}
@@ -311,12 +421,30 @@ function makeTemplate(g,w,h,box){
   let dev=0; for(const v of t) dev+=Math.abs(v); dev/=t.length;
   tmpl = {t, dev:Math.max(dev,6)};
 }
+/* gyroscope: move the frame exactly as much as the phone turns, so it stays glued to the scene */
+let gyroOK=false, lastG=0, shake=0, roll=null, upright=false;
+function shiftAll(dx,dy){ const set=new Set(picks); if(target) set.add(target); for(const b of set){ b.x+=dx; b.y+=dy; } }
+function fov(){ // visible field of view in radians (typical iPhone main camera: 65° x 51°)
+  const [mw,mh]=mediaSize(), [,,sw,sh]=visibleRect(), L=65*Math.PI/180, S=51*Math.PI/180;
+  return [(mw>=mh?L:S)*sw/mw, (mh>mw?L:S)*sh/mh];
+}
+function onMotion(e){
+  const a=e.accelerationIncludingGravity;
+  if(a&&a.x!=null){ upright = Math.abs(a.z)<6.5; const rl=Math.atan2(a.x,-a.y)*180/Math.PI; roll = roll==null? rl : roll+(rl-roll)*.2; }
+  const r=e.rotationRate; if(!r||r.beta==null||r.gamma==null) return;
+  const t=performance.now(), dt=lastG?Math.min(.1,(t-lastG)/1000):0; lastG=t;
+  shake = shake*.8 + (Math.abs(r.beta)+Math.abs(r.gamma))*.2;
+  if(!gyroOK && (r.beta||r.gamma)) gyroOK=true;
+  if(!target||src!=='live'||!dt||finding) return;
+  const [hf,vf]=fov(), k=Math.PI/180*dt;
+  shiftAll(r.gamma*k/hf, r.beta*k/vf);
+}
 function track(){
   if(!target||!tmpl) return;
   const f = grab(96), {w,h} = f, g = grayOf(f);
   let best=null;
-  const R = Math.round(w*.16);
-  for(const k of [.94,1,1.06]){
+  const R = Math.round(w*(gyroOK?.05:.16));
+  for(const k of (gyroOK?[1]:[.94,1,1.06])){
     const bw=target.s*w*k, bh=target.s*h*k;
     const bx=Math.round((target.x+target.s/2)*w - bw/2), by=Math.round((target.y+target.s/2)*h - bh/2);
     for(let dy=-R;dy<=R;dy+=2)for(let dx=-R;dx<=R;dx+=2){
@@ -326,13 +454,18 @@ function track(){
       if(!best||sad<best.sad) best={sad,x:(bx+dx)/w,y:(by+dy)/h,s:target.s*k};
     }
   }
-  if(best.sad > tmpl.dev*1.15+10){ if(++lost>6){ target=null; tmpl=null; toast('Lost the shot. Tap Find again.'); } return; }
-  lost=0; target={x:best.x,y:best.y,s:best.s};
+  if(gyroOK){ // gyro leads; the picture only nudges it gently
+    if(best.sad < tmpl.dev*1.0+8){ shiftAll((best.x-target.x)*.25,(best.y-target.y)*.25); }
+    return;
+  }
+  if(best.sad > tmpl.dev*1.15+10){ if(++lost>6){ clearShot(); toast('Lost the shot. Tap Find again.'); } return; }
+  lost=0; shiftAll(best.x-target.x,best.y-target.y); target.s=best.s;
 }
 
 /* ---------- guidance ---------- */
+let wasReady=false;
 function guide(){
-  ready=false;
+  wasReady=ready; ready=false;
   if(!src){ return setHint('Open the camera or pick a photo'); }
   if(finding) return setHint('Looking for the best shot…');
   if(busy) return setHint('Hold still…');
@@ -340,16 +473,18 @@ function guide(){
   if(!target){ return setHint(pose ? 'Fit your friend inside the pose, then shoot' : 'Tap Find to see the best shot'); }
   if(src==='photo'){ return setHint('Tap the yellow button to keep this shot'); }
   const cx=target.x+target.s/2-.5, cy=target.y+target.s/2-.5, ax=Math.abs(cx), ay=Math.abs(cy);
-  const tol=.06;
+  const tol=wasReady?.11:.06;
   if(ax>tol||ay>tol){
     if(ay>=ax) return setHint(cy<0?'Move your phone up':'Move your phone down');
     return setHint(cx<0?'Move your phone left':'Move your phone right');
   }
-  if(target.s<.82){
+  if(target.s<(wasReady?.75:.82)){
     const need=zoom/target.s, next=ZOOMS.find(z=>z>zoom && z<=need*1.15);
     return setHint(next ? `Tap ${next}x to zoom in` : 'Step a little closer');
   }
   if(target.s>1.2) return setHint('Step back a little');
+  if(gyroOK && shake>25) return setHint('Hold steady…');
+  if(roll!=null && upright && Math.abs(roll)>3 && (scene==='Beach'||scene==='Landscape')) return setHint('Straighten your phone');
   ready=true; setHint(pose ? "That's the pose. Shoot." : "That's the shot. Shoot.");
 }
 let lastHint='';
@@ -364,7 +499,7 @@ function draw(){
   octx.strokeStyle='rgba(255,255,255,.22)'; octx.lineWidth=1*d; octx.beginPath();
   for(const k of[1/3,2/3]){octx.moveTo(W*k,0);octx.lineTo(W*k,H);octx.moveTo(0,H*k);octx.lineTo(W,H*k);} octx.stroke();
   if(target){
-    shown = shown ? {x:shown.x+(target.x-shown.x)*.35, y:shown.y+(target.y-shown.y)*.35, s:shown.s+(target.s-shown.s)*.35} : {...target};
+    shown = shown ? {x:shown.x+(target.x-shown.x)*(gyroOK?.6:.18), y:shown.y+(target.y-shown.y)*(gyroOK?.6:.18), s:shown.s+(target.s-shown.s)*.2} : {...target};
     const x=shown.x*W, y=shown.y*H, w=shown.s*W, h=shown.s*H, cx=x+w/2, cy=y+h/2;
     // dim outside
     octx.save(); octx.fillStyle='rgba(0,0,0,.28)'; octx.fillRect(0,0,W,H); octx.globalCompositeOperation='destination-out'; rr(octx,x,y,w,h,14*d); octx.fill(); octx.restore();
@@ -377,6 +512,13 @@ function draw(){
       plus(W/2,H/2,'rgba(255,255,255,.9)',9*d);
     }
     plus(cx,cy,'#f2d53c',11*d);
+  }
+  if(src==='live' && roll!=null && upright){ // level: a line that turns yellow when the phone is straight
+    const lv=Math.abs(roll)<1.5, cx=W/2, cy=H/2, L=W*.16, gap=W*.06, an=-roll*Math.PI/180;
+    octx.save(); octx.lineWidth=2*d; octx.strokeStyle=lv?'#f2d53c':'rgba(255,255,255,.75)';
+    octx.beginPath(); octx.moveTo(cx-gap-L*.5,cy); octx.lineTo(cx-gap,cy); octx.moveTo(cx+gap,cy); octx.lineTo(cx+gap+L*.5,cy); octx.stroke();
+    if(!lv){ octx.translate(cx,cy); octx.rotate(an); octx.beginPath(); octx.moveTo(-gap+2*d,0); octx.lineTo(gap-2*d,0); octx.stroke(); }
+    octx.restore();
   }
   if(pose) drawPose(pose, target? (shown) : {x:.18,y:.12,s:.64});
 }
@@ -432,31 +574,49 @@ function loop(t){
 }
 
 /* ---------- find button ---------- */
-$('findBtn').onclick=()=>{
+function clearShot(){ target=null; shown=null; tmpl=null; picks=[]; $('picks').hidden=true; $('why').textContent=''; $('tag').hidden=true; $('findLbl').textContent='Find'; $('findBtn').classList.remove('on'); }
+function choose(i){
+  if(!picks[i]) return; cur=i; target=picks[i]; shown=null;
+  const f=grab(96); makeTemplate(grayOf(f),f.w,f.h,target); lost=0;
+  $('why').textContent=target.why||'';
+  document.querySelectorAll('#picks button').forEach((b,k)=>b.classList.toggle('on',k===i));
+}
+$('picks').addEventListener('click',e=>{ const i=e.target.dataset.i; if(i!=null) choose(+i); });
+// swipe left / right on the viewfinder to switch suggestion
+let sx0=null; vf.addEventListener('touchstart',e=>sx0=e.touches[0].clientX,{passive:true});
+vf.addEventListener('touchend',e=>{ if(sx0==null||!picks.length) return; const dx=e.changedTouches[0].clientX-sx0; sx0=null; if(Math.abs(dx)>50) choose(Math.max(0,Math.min(picks.length-1,cur+(dx<0?1:-1)))); });
+$('findBtn').onclick=async()=>{
   if(!src) return toast('Open the camera or pick a photo first');
-  if(target){ target=null; shown=null; tmpl=null; $('findLbl').textContent='Find'; $('findBtn').classList.remove('on'); return; }
+  if(target){ clearShot(); return; }
   finding=true; guide();
-  setTimeout(()=>{ // let the hint paint first
-    try{
-      const {box,f,g}=findShot();
-      target={x:box.x,y:box.y,s:box.s}; shown=null; makeTemplate(g,f.w,f.h,target); lost=0;
-      $('findLbl').textContent='Clear'; $('findBtn').classList.add('on');
-    }catch(e){ toast('Could not read the view. Try again.'); }
-    finding=false;
-  },60);
+  loadDetector();
+  await Promise.race([detLoading, new Promise(r=>setTimeout(r, detector?0:5000))]);
+  await new Promise(r=>setTimeout(r,30));
+  try{
+    const sc=analyze(), objs=detectObjects(); scene=classify(sc,objs);
+    picks=suggest(sc,objs,scene);
+    $('tag').textContent=scene; $('tag').hidden=false;
+    $('picks').hidden=false; $('findLbl').textContent='Clear'; $('findBtn').classList.add('on');
+    finding=false; choose(1);
+  }catch(e){ console.error(e); toast('Could not read the view. Try again.'); }
+  finding=false;
 };
 
 /* ---------- ratio ---------- */
-$('ratioBtn').onclick=()=>{ ratioI=(ratioI+1)%RATIOS.length; target=null; shown=null; tmpl=null; $('findLbl').textContent='Find'; $('findBtn').classList.remove('on'); layout(); };
+$('ratioBtn').onclick=()=>{ ratioI=(ratioI+1)%RATIOS.length; clearShot(); layout(); };
 
 /* ---------- camera ---------- */
 async function startCamera(){
   try{
+    const pm = window.DeviceMotionEvent?.requestPermission ? DeviceMotionEvent.requestPermission().catch(()=>'denied') : Promise.resolve('granted');
     if(!navigator.mediaDevices?.getUserMedia) throw new Error('none');
-    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1440}},audio:false});
+    let stream;
+    try{ stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:3840},height:{ideal:2160}},audio:false}); }
+    catch(e){ stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false}); }
+    if(await pm==='granted') addEventListener('devicemotion', onMotion);
     video.srcObject=stream; video.hidden=false; still.hidden=true; $('empty').hidden=true;
     await video.play().catch(()=>{});
-    src='live'; $('intro').hidden=true; layout();
+    src='live'; $('intro').hidden=true; layout(); loadDetector();
   }catch(e){
     $('intro').hidden=true; layout();
     $('introNote').textContent='';
@@ -472,14 +632,46 @@ $('file').addEventListener('change',e=>{
   still.onload=()=>{
     if(video.srcObject){ video.srcObject.getTracks().forEach(t=>t.stop()); video.srcObject=null; }
     video.hidden=true; still.hidden=false; $('empty').hidden=true; $('intro').hidden=true;
-    src='photo'; target=null; shown=null; setZoom(1); layout();
-    $('findLbl').textContent='Find'; $('findBtn').classList.remove('on');
+    src='photo'; clearShot(); setZoom(1); layout();
     setTimeout(()=>$('findBtn').click(),150); // find it straight away
   };
-  still.src=url; e.target.value='';
+  still.src=url; e.target.value=''; loadDetector();
 });
 
 /* ---------- capture ---------- */
+function nextFrame(){ return new Promise(r=> video.requestVideoFrameCallback ? video.requestVideoFrameCallback(()=>r()) : setTimeout(r,50)); }
+function small(cv){ // grayscale copy ~200px wide
+  const w=200, h=Math.round(200*cv.height/cv.width), t=document.createElement('canvas'); t.width=w; t.height=h;
+  const x=t.getContext('2d',{willReadFrequently:true}); x.drawImage(cv,0,0,w,h);
+  const d=x.getImageData(0,0,w,h).data, g=new Float32Array(w*h);
+  for(let i=0;i<g.length;i++) g[i]=.299*d[i*4]+.587*d[i*4+1]+.114*d[i*4+2];
+  return {w,h,g};
+}
+function sharpness(cv){ // variance of the Laplacian: higher = sharper
+  const {w,h,g}=small(cv); let s=0,s2=0,n=0;
+  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x, l=4*g[i]-g[i-1]-g[i+1]-g[i-w]-g[i+w]; s+=l; s2+=l*l; n++;}
+  return s2/n-(s/n)**2;
+}
+function align(a,b,scale){ // find the small shift of b that best matches a
+  let best=[0,0], bs=Infinity; const R=6, m=12;
+  for(let dy=-R;dy<=R;dy++)for(let dx=-R;dx<=R;dx++){
+    let sad=0;
+    for(let y=m;y<a.h-m;y+=2)for(let x=m;x<a.w-m;x+=2) sad+=Math.abs(a.g[y*a.w+x]-b.g[(y+dy)*a.w+x+dx]);
+    if(sad<bs){bs=sad;best=[dx,dy];}
+  }
+  return [Math.round(best[0]*scale), Math.round(best[1]*scale)];
+}
+function brightenInto(ctx, acc, N, W, H){
+  const out=ctx.createImageData(W,H), o=out.data; let m=0;
+  for(let j=0;j<acc.length;j+=3) m+=.299*acc[j]+.587*acc[j+1]+.114*acc[j+2];
+  m/=N*acc.length/3;
+  const gain=Math.min(2.6,Math.max(1,100/(m+1)));
+  for(let i=0,j=0;i<o.length;i+=4,j+=3){
+    for(let q=0;q<3;q++){ let v=acc[j+q]/N/255*gain; v=v/(1+v*.3)*1.3; o[i+q]=Math.pow(Math.min(1,v),.9)*255; }
+    o[i+3]=255;
+  }
+  ctx.putImageData(out,0,0);
+}
 async function capture(){
   if(!src) return toast('Open the camera or pick a photo first');
   if(busy) return;
@@ -489,28 +681,40 @@ async function capture(){
   if(src==='photo' && crop){ // keep only the found shot
     sx+=crop.x*sw; sy+=crop.y*sh; sw*=crop.s; sh*=crop.s; crop=null;
   }
-  const k=Math.min(1, 3000/Math.max(sw,sh)), c=document.createElement('canvas');
+  const k=Math.min(1, 4032/Math.max(sw,sh)), c=document.createElement('canvas');
   c.width=Math.round(sw*k); c.height=Math.round(sh*k);
   const cx2=c.getContext('2d',{willReadFrequently:true});
-  if(night){
+  if(src==='live'){
     busy=true; guide();
-    const N = src==='live' ? 10 : 1, acc=new Float32Array(c.width*c.height*3);
-    for(let k=0;k<N;k++){ // stack several frames: averaging removes the grainy noise of dark scenes
-      cx2.drawImage(media(),sx,sy,sw,sh,0,0,c.width,c.height);
-      const d=cx2.getImageData(0,0,c.width,c.height).data;
-      for(let i=0,j=0;i<d.length;i+=4,j+=3){acc[j]+=d[i];acc[j+1]+=d[i+1];acc[j+2]+=d[i+2];}
-      if(k<N-1) await new Promise(r=>setTimeout(r,90));
+    // burst: grab several frames and keep the sharpest one(s) so hand shake doesn't blur the photo
+    const N = night ? 8 : 4, frames=[];
+    for(let k=0;k<N;k++){
+      const f=document.createElement('canvas'); f.width=c.width; f.height=c.height;
+      f.getContext('2d',{willReadFrequently:true}).drawImage(media(),sx,sy,sw,sh,0,0,c.width,c.height);
+      frames.push({c:f, s:sharpness(f)});
+      if(k<N-1) await nextFrame();
     }
-    const out=cx2.createImageData(c.width,c.height), o=out.data; let m=0;
-    for(let j=0;j<acc.length;j+=3) m+=.299*acc[j]+.587*acc[j+1]+.114*acc[j+2];
-    m/=N*acc.length/3;
-    const gain=Math.min(4,Math.max(1,110/(m+1)));
-    for(let i=0,j=0;i<o.length;i+=4,j+=3){
-      for(let q=0;q<3;q++){ let v=acc[j+q]/N/255*gain; v=v/(1+v*.35)*1.35; o[i+q]=Math.pow(Math.min(1,v),.85)*255; }
-      o[i+3]=255;
+    frames.sort((a,b)=>b.s-a.s);
+    if(!night){ cx2.drawImage(frames[0].c,0,0); }
+    else{
+      // night: line up the 4 sharpest frames, then average them to clean up noise
+      const use=frames.slice(0,4), ref=use[0].c, W=c.width, H=c.height, acc=new Float32Array(W*H*3);
+      const sm=small(ref);
+      for(const fr of use){
+        const [dx,dy]= fr.c===ref ? [0,0] : align(sm, small(fr.c), W/sm.w);
+        cx2.drawImage(ref,0,0); cx2.drawImage(fr.c,-dx,-dy);
+        const d=cx2.getImageData(0,0,W,H).data;
+        for(let i=0,j=0;i<d.length;i+=4,j+=3){acc[j]+=d[i];acc[j+1]+=d[i+1];acc[j+2]+=d[i+2];}
+      }
+      brightenInto(cx2, acc, use.length, W, H);
     }
-    cx2.putImageData(out,0,0); busy=false;
-  } else cx2.drawImage(media(),sx,sy,sw,sh,0,0,c.width,c.height);
+    busy=false;
+  } else {
+    cx2.drawImage(media(),sx,sy,sw,sh,0,0,c.width,c.height);
+    if(night){ const d=cx2.getImageData(0,0,c.width,c.height).data, acc=new Float32Array(c.width*c.height*3);
+      for(let i=0,j=0;i<d.length;i+=4,j+=3){acc[j]=d[i];acc[j+1]=d[i+1];acc[j+2]=d[i+2];}
+      brightenInto(cx2, acc, 1, c.width, c.height); }
+  }
   const fl=$('flash'); fl.style.transition='none'; fl.style.opacity=.8; requestAnimationFrame(()=>{fl.style.transition='opacity .3s';fl.style.opacity=0;});
   lastShot=c; $('thumb').style.backgroundImage=`url(${c.toDataURL('image/jpeg',.6)})`;
   openEditor(c, src==='live' && !ready ? crop : null);
